@@ -16,7 +16,7 @@ const FORCE_REPORT = E("FORCE_REPORT") === "true";
 const DRY = E("DRY_RUN") === "true"; // true ise Telegram yerine ekrana yazar
 const STATE_FILE = E("STATE_FILE", "state.json");
 const IDLE_MIN = Number(E("IDLE_MINUTES", "120"));
-const REPORT_GAP_MIN = Number(E("REPORT_GAP_MINUTES", "55"));
+const REPORT_GAP_MIN = Number(E("REPORT_GAP_MINUTES", "50"));
 
 const missing = [];
 if (!META_TOKEN) missing.push("META_TOKEN");
@@ -45,6 +45,7 @@ async function graph(path, params = {}) {
   return json;
 }
 
+const TAX = Number(E("TAX_RATE", "20")) / 100; // KDV orani (%)
 const DIV = Number(E("MINOR_DIVISOR", "100")); // Meta tutarlari kurus/cent cinsinden verir
 const esc = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const getMsgs = (actions) =>
@@ -203,21 +204,21 @@ function buildCard(a, icon, rSpend, rMsgs, failed) {
   out.push(`${icon} <b>${esc(a.name)}</b> — ${STATUS[a.status] ?? a.status}`);
   out.push("");
   out.push("💳 <b>Ödeme</b>");
-  out.push(a.balance == null ? "• Borç bakiye: alınamadı" : `• Borç bakiye: <b>${m(a.balance)}</b>`);
+  out.push(a.balance == null ? "• Borç bakiye: alınamadı" : `• Borç bakiye: <b>${m(a.balance)}</b> (vergi dahil ≈ <b>${m(a.balance * (1 + TAX))}</b>)`);
   if (a.bills == null) out.push("• Bugünkü ödemeler: Meta'dan alınamadı");
   else if (!a.bills.length) out.push("• Bugün ödeme çekimi yok");
   else {
     for (const b of a.bills) {
-      const amt = b.amount != null ? ` ${m(b.amount / DIV)}` : "";
+      const amt = b.amount != null ? ` ${m(b.amount / DIV)} (vergi dahil ≈ ${m((b.amount / DIV) * (1 + TAX))})` : "";
       out.push(`• ${timeTR(b.time)} ${EVENT_TR[b.type] ?? b.type}${amt}`);
     }
   }
   if (failed.length) out.push("🚨 <b>Bugün başarısız ödeme var, kartı kontrol et!</b>");
-  if (a.lifetime != null) out.push(`• Toplam çekilen (hesap açılışından beri): ${m(a.lifetime)}`);
+  if (a.lifetime != null) out.push(`• Toplam çekilen (hesap açılışından beri): ${m(a.lifetime)} (vergi dahil ≈ ${m(a.lifetime * (1 + TAX))})`);
   if (a.cap != null) out.push(`• Harcama limiti: ${m(a.cap)}`);
   out.push("");
   out.push("📈 <b>Bugün</b>");
-  out.push(`• Harcama: <b>${m(a.spend)}</b>`);
+  out.push(`• Harcama: <b>${m(a.spend)}</b> (vergi dahil ≈ ${m(a.spend * (1 + TAX))})`);
   out.push(`• Mesaj: <b>${a.msgs}</b>` + (a.msgs ? ` (mesaj başı ${m(a.spend / a.msgs)})` : ""));
   out.push(`• Son rapordan beri: +${m(rSpend)} / +${rMsgs} mesaj`);
   out.push(`• Aktif kampanya: ${a.activeCampaigns}`);
