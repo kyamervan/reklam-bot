@@ -45,8 +45,59 @@ async function graph(path, params = {}) {
   return json;
 }
 
+const DIV = Number(E("MINOR_DIVISOR", "100")); // Meta tutarlari kurus/cent cinsinden verir
+const esc = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const getMsgs = (actions) =>
+  Number((actions ?? []).find((x) => x.action_type === MSG_TYPE)?.value ?? 0);
+const BILL_EVENTS = new Set([
+  "ad_account_billing_charge", "ad_account_billing_charge_failed", "ad_account_billing_decline",
+  "ad_account_billing_refund", "ad_account_billing_chargeback", "ad_account_billing_chargeback_reversal",
+]);
+const EVENT_TR = {
+  ad_account_billing_charge: "✅ Ödeme alındı",
+  ad_account_billing_charge_failed: "❌ Ödeme BAŞARISIZ",
+  ad_account_billing_decline: "❌ Kart reddedildi",
+  ad_account_billing_refund: "↩️ İade",
+  ad_account_billing_chargeback: "↩️ Banka iadesi",
+  ad_account_billing_chargeback_reversal: "✅ Banka iadesi iptal",
+};
+
+function findAmount(extra) {
+  // extra_data icinde tutar varsa bulmaya calisir (yapi degisebilir)
+  try {
+    const o = typeof extra === "string" ? JSON.parse(extra) : extra;
+    const hit = (x) => {
+      if (!x || typeof x !== "object") return null;
+      for (const [k, v] of Object.entries(x)) {
+        if (/amount|value/i.test(k) && v !== "" && !isNaN(Number(v)) && Number(v) !== 0) return Number(v);
+        const r = hit(v);
+        if (r != null) return r;
+      }
+      return null;
+    };
+    return hit(o);
+  } catch {
+    return null;
+  }
+}
+
+function dayStartTR() {
+  const d = new Date(Date.now() + 3 * 3600e3); // Turkiye UTC+3
+  d.setUTCHours(0, 0, 0, 0);
+  return Math.floor((d.getTime() - 3 * 3600e3) / 1000);
+}
+
 async function readAccount(id) {
-  const info = await graph(`act_${id}`, { fields: "name,account_status,currency" });
+  const notes = [];
+  let info;
+  try {
+    info = await graph(`act_${id}`, {
+      fields: "name,account_status,currency,balance,amount_spent,spend_cap,disable_reason,timezone_name",
+    });
+  } catch {
+    info = await graph(`act_${id}`, { fields: "name,account_status,currency" });
+    notes.push("bakiye alınamadı");
+  }
   const camps = await graph(`act_${id}/campaigns`, { fields: "effective_status", limit: "200" });
   const bad = await graph(`act_${id}/ads`, {
     fields: "name,effective_status",
@@ -55,17 +106,58 @@ async function readAccount(id) {
   });
   const ins = await graph(`act_${id}/insights`, { fields: "spend,actions", date_preset: "today" });
   const row = ins.data?.[0] ?? {};
-  const msgs = Number((row.actions ?? []).find((a) => a.action_type === MSG_TYPE)?.value ?? 0);
+
+  let hours = null; // [{h, spend, msgs}]
+  try {
+    const hr = await graph(`act_${id}/insights`, {
+      fields: "spend,actions",
+      date_preset: "today",
+      breakdowns: "hourly_stats_aggregated_by_advertiser_time_zone",
+      limit: "50",
+    });
+    hours = (hr.data ?? [])
+      .map((r) => ({
+        h: Number(String(r.hourly_stats_aggregated_by_advertiser_time_zone).slice(0, 2)),
+        spend: Number(r.spend ?? 0),
+        msgs: getMsgs(r.actions),
+      }))
+      .sort((x, y) => x.h - y.h);
+  } catch (e) {
+    notes.push("saatlik döküm alınamadı");
+  }
+
+  let bills = null; // [{type, time, amount}]
+  try {
+    const ac = await graph(`act_${id}/activities`, {
+      fields: "event_type,event_time,extra_data",
+      since: String(dayStartTR()),
+      limit: "100",
+    });
+    bills = (ac.data ?? [])
+      .filter((x) => BILL_EVENTS.has(x.event_type))
+      .map((x) => ({ type: x.event_type, time: x.event_time, amount: findAmount(x.extra_data) }));
+  } catch (e) {
+    notes.push("ödeme kayıtları alınamadı");
+  }
+
+  const money2 = (v) => (v == null || v === "" ? null : Number(v) / DIV);
   return {
     id,
     name: info.name || id,
     status: Number(info.account_status),
     currency: info.currency || "",
+    balance: money2(info.balance),
+    lifetime: money2(info.amount_spent),
+    cap: Number(info.spend_cap) ? money2(info.spend_cap) : null,
+    disableReason: Number(info.disable_reason || 0),
     activeCampaigns: (camps.data ?? []).filter((c) => c.effective_status === "ACTIVE").length,
     badIds: (bad.data ?? []).map((a) => a.id).sort(),
     badNames: (bad.data ?? []).map((a) => a.name || a.id),
     spend: Number(row.spend ?? 0),
-    msgs,
+    msgs: getMsgs(row.actions),
+    hours,
+    bills,
+    notes,
   };
 }
 
@@ -77,9 +169,9 @@ async function send(text) {
   const res = await fetch(`https://api.telegram.org/bot${TG_TOKEN}/sendMessage`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ chat_id: TG_CHAT, text, disable_web_page_preview: true }),
+    body: JSON.stringify({ chat_id: TG_CHAT, text, parse_mode: "HTML", disable_web_page_preview: true }),
   });
-  if (!res.ok) console.error("Telegram hatası: HTTP " + res.status);
+  if (!res.ok) console.error("Telegram hatası: HTTP " + res.status + " " + (await res.text().catch(() => "")));
 }
 
 function loadState() {
@@ -95,9 +187,54 @@ state.acc ??= {};
 const now = Date.now();
 const doReport = FORCE_REPORT || !state.lastReport || (now - state.lastReport) / 60000 >= REPORT_GAP_MIN;
 const alerts = [];
-const lines = [];
-let totalSpend = 0;
-let totalMsgs = 0;
+const cards = [];
+
+const hh = (h) => String(h).padStart(2, "0");
+const tl = (v) => money(v) + " TL";
+const timeTR = (t) =>
+  new Date(typeof t === "number" ? t * 1000 : t).toLocaleTimeString("tr-TR", {
+    timeZone: "Europe/Istanbul", hour: "2-digit", minute: "2-digit",
+  });
+
+function buildCard(a, icon, rSpend, rMsgs, failed) {
+  const cur = a.currency && a.currency !== "TRY" ? " " + a.currency : " TL";
+  const m = (v) => money(v) + cur;
+  const out = [];
+  out.push(`${icon} <b>${esc(a.name)}</b> — ${STATUS[a.status] ?? a.status}`);
+  out.push("");
+  out.push("💳 <b>Ödeme</b>");
+  out.push(a.balance == null ? "• Borç bakiye: alınamadı" : `• Borç bakiye: <b>${m(a.balance)}</b>`);
+  if (a.bills == null) out.push("• Bugünkü ödemeler: Meta'dan alınamadı");
+  else if (!a.bills.length) out.push("• Bugün ödeme çekimi yok");
+  else {
+    for (const b of a.bills) {
+      const amt = b.amount != null ? ` ${m(b.amount / DIV)}` : "";
+      out.push(`• ${timeTR(b.time)} ${EVENT_TR[b.type] ?? b.type}${amt}`);
+    }
+  }
+  if (failed.length) out.push("🚨 <b>Bugün başarısız ödeme var, kartı kontrol et!</b>");
+  if (a.lifetime != null) out.push(`• Toplam çekilen (hesap açılışından beri): ${m(a.lifetime)}`);
+  if (a.cap != null) out.push(`• Harcama limiti: ${m(a.cap)}`);
+  out.push("");
+  out.push("📈 <b>Bugün</b>");
+  out.push(`• Harcama: <b>${m(a.spend)}</b>`);
+  out.push(`• Mesaj: <b>${a.msgs}</b>` + (a.msgs ? ` (mesaj başı ${m(a.spend / a.msgs)})` : ""));
+  out.push(`• Son rapordan beri: +${m(rSpend)} / +${rMsgs} mesaj`);
+  out.push(`• Aktif kampanya: ${a.activeCampaigns}`);
+  if (a.badIds.length) out.push(`• ⚠️ Sorunlu reklam: ${esc(a.badNames.slice(0, 3).join(", "))}`);
+  out.push("");
+  out.push("🕐 <b>Saatlik mesaj (00:00 → şimdi)</b>");
+  if (a.hours == null) out.push("Saatlik döküm alınamadı");
+  else if (!a.hours.length) out.push("Henüz veri yok");
+  else {
+    const rows = a.hours.map(
+      (x) => `${hh(x.h)}:00  ${String(x.msgs).padStart(3)} mesaj  ${money(x.spend).padStart(9)} TL`
+    );
+    out.push("<pre>" + rows.join("\n") + "</pre>");
+  }
+  if (a.notes.length) out.push("ℹ️ " + a.notes.join(", "));
+  return out.join("\n");
+}
 
 for (const id of ACCOUNTS) {
   const st = (state.acc[id] ??= { alerted: [] });
@@ -106,8 +243,8 @@ for (const id of ACCOUNTS) {
   try {
     a = await readAccount(id);
   } catch (e) {
-    cur.set("hata:" + e.message, `🚨 ${id}: veri alınamadı (${e.message})`);
-    lines.push(`🚨 ${id}: veri alınamadı`);
+    cur.set("hata:" + e.message, `🚨 ${id}: veri alınamadı (${esc(e.message)})`);
+    if (doReport) cards.push(`🚨 <b>${id}</b>: veri alınamadı (${esc(e.message)})`);
     for (const [k, m] of cur) if (!(st.alerted ?? []).includes(k)) alerts.push(m);
     st.alerted = [...cur.keys()];
     continue;
@@ -125,42 +262,39 @@ for (const id of ACCOUNTS) {
   }
   st.idle = dSpend > 0 && dMsgs === 0 ? (st.idle ?? 0) + elapsed : 0;
 
-  if (a.status !== 1) cur.set("hesap:" + a.status, `🚨 ${a.name}: hesap durumu "${STATUS[a.status] ?? a.status}"`);
+  if (a.status !== 1) cur.set("hesap:" + a.status, `🚨 ${esc(a.name)}: hesap durumu "${STATUS[a.status] ?? a.status}"`);
   if (a.badIds.length)
     cur.set(
       "reklam:" + a.badIds.join(","),
-      `⚠️ ${a.name}: ${a.badIds.length} reklam reddedildi/sorunlu: ${a.badNames.slice(0, 3).join(", ")}`
+      `⚠️ ${esc(a.name)}: ${a.badIds.length} reklam reddedildi/sorunlu: ${esc(a.badNames.slice(0, 3).join(", "))}`
     );
+  const failed = (a.bills ?? []).filter((b) => /failed|decline/.test(b.type));
+  if (failed.length) cur.set("odeme:" + failed.length, `🚨 ${esc(a.name)}: bugün ${failed.length} BAŞARISIZ ödeme denemesi`);
   if (st.idle >= IDLE_MIN)
-    cur.set("sessiz", `⚠️ ${a.name}: ${(st.idle / 60).toFixed(1)} saattir harcama var ama yeni mesaj yok`);
+    cur.set("sessiz", `⚠️ ${esc(a.name)}: ${(st.idle / 60).toFixed(1)} saattir harcama var ama yeni mesaj yok`);
   for (const [k, m] of cur) if (!(st.alerted ?? []).includes(k)) alerts.push(m);
   st.alerted = [...cur.keys()];
 
   const icon =
-    a.status !== 1 ? "🚨" : a.badIds.length || st.idle >= IDLE_MIN ? "⚠️" : a.activeCampaigns > 0 ? "✅" : "⏸";
-  let line = `${icon} ${a.name}: ${STATUS[a.status] ?? a.status} | ${a.activeCampaigns} aktif kampanya | Bugün ${money(a.spend)} ${a.currency} | ${a.msgs} mesaj`;
+    a.status !== 1 ? "🚨" : a.badIds.length || failed.length || st.idle >= IDLE_MIN ? "⚠️" : a.activeCampaigns > 0 ? "✅" : "⏸";
   if (doReport) {
     const rSpend = a.spend < (st.rSpend ?? 0) ? a.spend : a.spend - (st.rSpend ?? 0);
     const rMsgs = a.msgs < (st.rMsgs ?? 0) ? a.msgs : a.msgs - (st.rMsgs ?? 0);
-    line += ` | Son saat +${money(rSpend)} / +${rMsgs} mesaj`;
     st.rSpend = a.spend;
     st.rMsgs = a.msgs;
+    cards.push(buildCard(a, icon, rSpend, rMsgs, failed));
   }
-  lines.push(line);
-  totalSpend += a.spend;
-  totalMsgs += a.msgs;
 
   st.spend = a.spend;
   st.msgs = a.msgs;
   st.ts = now;
 }
 
-if (alerts.length) await send("🔔 UYARI\n" + alerts.join("\n"));
+if (alerts.length) await send("🔔 <b>UYARI</b>\n" + alerts.join("\n"));
 if (doReport) {
-  const time = new Date(now).toLocaleTimeString("tr-TR", {
-    timeZone: "Europe/Istanbul", hour: "2-digit", minute: "2-digit",
-  });
-  await send(`📊 ${time} Reklam Raporu\n${lines.join("\n")}\nToplam bugün: ${money(totalSpend)} | ${totalMsgs} mesaj`);
+  const time = timeTR(now / 1000);
+  await send(`📊 <b>Reklam Raporu</b> — ${time}`);
+  for (const c of cards) await send(c);
   state.lastReport = now;
 }
 fs.writeFileSync(STATE_FILE, JSON.stringify(state));
