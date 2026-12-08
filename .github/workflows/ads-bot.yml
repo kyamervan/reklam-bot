@@ -1,0 +1,48 @@
+name: ads-bot
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      force_report:
+        description: "Raporu hemen gonder"
+        type: boolean
+        default: true
+
+concurrency:
+  group: ads-bot
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Onceki durumu geri yukle
+        uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: ads-state-none
+          restore-keys: ads-state-
+      - name: Calistir
+        env:
+          META_TOKEN: ${{ secrets.META_TOKEN }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ACCOUNT_IDS: ${{ secrets.ACCOUNT_IDS }}
+          FORCE_REPORT: ${{ github.event.inputs.force_report }}
+        run: node index.mjs
+      - name: Durumu kaydet
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: ads-state-${{ github.run_id }}-${{ github.run_attempt }}
