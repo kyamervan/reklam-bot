@@ -432,43 +432,53 @@ function campaignLines(a) {
 function summaryMessage(a, icon, pay, rSpend, rMsgs, todayKey) {
   const cur = a.currency;
   const m = (v) => `${money(v)} ${cur}`;
-  const both = (v) => `<b>${m(v)}</b> (KDV dahil ${m(withTax(v))})`;
-  const out = [`${icon} <b>${esc(a.name)}</b> — ${ACCOUNT_STATUS[a.status] ?? a.status}`, LINE];
+  const tax = (v) => `+KDV ${money(withTax(v))}`;
+  const out = [`${icon} <b>${esc(a.name)}</b> · ${ACCOUNT_STATUS[a.status] ?? a.status}`, LINE];
 
   out.push("💳 <b>ÖDEME</b>");
-  out.push(a.balance == null ? "Borç bakiye: okunamadı" : `Borç bakiye: ${both(a.balance)}`);
-  if (a.payments == null) out.push("Ödeme kayıtları: Meta'dan okunamadı");
+  out.push(a.balance == null ? "• Borç bakiye: okunamadı" : `• Borç bakiye: <b>${m(a.balance)}</b> (${tax(a.balance)})`);
+  if (a.payments == null) out.push("• Ödeme kayıtları okunamadı");
   else {
-    out.push(`Bugün çekilen: ${pay.todayCount ? both(pay.todayTotal) : "yok"}`);
+    out.push(
+      pay.todayCount
+        ? `• Bugün çekilen: <b>${m(pay.todayTotal)}</b> (${tax(pay.todayTotal)})`
+        : "• Bugün çekilen: yok"
+    );
     for (const p of pay.todayList) {
       const meta = BILLING_EVENTS[p.type];
-      out.push(`   ${clock(p.time)} ${meta.icon} ${meta.label}` + (p.amount != null && !meta.failed ? ` ${m(p.amount)}` : ""));
+      out.push(`     ${clock(p.time)}  ${meta.icon} ${meta.label}` + (p.amount != null && !meta.failed ? `  ${m(p.amount)}` : ""));
     }
-    out.push(`${monthLabel(todayKey)} toplam çekilen: ${pay.monthCount ? both(pay.monthTotal) + ` · ${pay.monthCount} ödeme` : "yok"}`);
+    out.push(
+      pay.monthCount
+        ? `• ${monthLabel(todayKey)}: <b>${m(pay.monthTotal)}</b> (${tax(pay.monthTotal)}) · ${pay.monthCount} ödeme`
+        : `• ${monthLabel(todayKey)}: ödeme yok`
+    );
   }
   if (pay.failedToday) out.push("🚨 <b>Bugün başarısız ödeme var, kartı kontrol et!</b>");
-  if (a.lifetime != null) out.push(`Açılıştan beri çekilen: ${m(a.lifetime)} (KDV dahil ${m(withTax(a.lifetime))})`);
-  if (a.cap != null) out.push(`Harcama limiti: ${m(a.cap)}`);
+  if (a.cap != null) out.push(`• Harcama limiti: ${m(a.cap)}`);
 
-  out.push(LINE, "📈 <b>BUGÜN (hesap toplamı)</b>");
-  out.push(`Harcama: <b>${m(a.spend)}</b> (KDV dahil ${m(withTax(a.spend))})`);
-  out.push(`Mesaj: <b>${a.msgs}</b>` + (a.msgs ? ` · mesaj başı ${m(a.spend / a.msgs)}` : ""));
-  out.push(`Son rapordan beri: +${m(rSpend)} · +${rMsgs} mesaj`);
+  out.push("", "📈 <b>BUGÜN</b> (bu firmanın toplamı)");
+  out.push(`• Harcama: <b>${m(a.spend)}</b> (${tax(a.spend)})`);
+  out.push(`• Mesaj: <b>${a.msgs}</b>` + (a.msgs ? ` · mesaj başı ${m(a.spend / a.msgs)}` : ""));
+  out.push(`• Son rapordan beri: +${m(rSpend)} · +${rMsgs} mesaj`);
 
-  out.push(LINE, "📣 <b>KAMPANYALAR</b>", ...campaignLines(a));
+  out.push("", "📣 <b>KAMPANYALAR</b>", ...campaignLines(a));
   if (a.badNames.length) out.push(`⚠️ Sorunlu reklam: ${esc(a.badNames.slice(0, 3).join(", "))}`);
+  if (a.lifetime != null) out.push("", `ℹ️ Açılıştan beri çekilen: ${m(a.lifetime)} (${tax(a.lifetime)})`);
   if (a.notes.length) out.push("ℹ️ " + a.notes.join(", "));
   return out.join("\n");
 }
 
+// Saatlik tablo: mesaj sayısı çubukla gösterilir.
 function hourlyMessage(a) {
-  const out = [`🕐 <b>${esc(a.name)} — saatlik (00:00 → şimdi)</b>`];
+  const out = ["🕐 <b>SAATLİK</b> (00:00 → şimdi)"];
   if (a.hours == null) out.push("Saatlik döküm okunamadı.");
   else if (!a.hours.length) out.push("Henüz veri yok.");
   else {
-    const rows = a.hours.map(
-      (x) => `${String(x.hour).padStart(2, "0")}:00 ${String(x.msgs).padStart(4)} mesaj ${money(x.spend).padStart(10)} ${a.currency}`
-    );
+    const rows = a.hours.map((x) => {
+      const bar = "█".repeat(Math.min(x.msgs, 10)).padEnd(10, "·");
+      return `${String(x.hour).padStart(2, "0")}:00 ${bar} ${String(x.msgs).padStart(3)} msj ${String(Math.round(x.spend)).padStart(5)} ${a.currency}`;
+    });
     out.push("<pre>" + rows.join("\n") + "</pre>");
   }
   return out.join("\n");
@@ -531,11 +541,13 @@ async function runOnce() {
   state.global ??= {};
   const now = Date.now();
   const todayKey = dayKey(now);
-  const doReport = CFG.forceReport || !state.lastReport || (now - state.lastReport) / 60000 >= CFG.reportGapMin;
+  const hourKey = `${todayKey} ${new Intl.DateTimeFormat("en-GB", { timeZone: TZ, hour: "2-digit", hourCycle: "h23" }).format(now)}`;
+  const doReport = CFG.forceReport || state.lastReportHour !== hourKey; // her saat başında bir kez
   const sinceUnix = startOfDayUnix(doReport ? todayKey.slice(0, 7) + "-01" : todayKey);
 
   const alertMsgs = [];
   const cards = [];
+  const overview = [];
   const failures = [];
 
   for (const id of CFG.accounts) {
@@ -562,10 +574,16 @@ async function runOnce() {
       const rMsgs = a.msgs < (st.rMsgs ?? 0) ? a.msgs : a.msgs - (st.rMsgs ?? 0);
       st.rSpend = a.spend;
       st.rMsgs = a.msgs;
-      cards.push(
-        summaryMessage(a, accountIcon(a, pay, st), pay, rSpend, rMsgs, todayKey),
-        hourlyMessage(a),
-        paymentsByDayMessage(a, pay, todayKey)
+      const icon = accountIcon(a, pay, st);
+      const card = summaryMessage(a, icon, pay, rSpend, rMsgs, todayKey);
+      const hourly = hourlyMessage(a);
+      // Telegram sınırı 4096 karakter: sığıyorsa tek mesaj, sığmıyorsa ayrı
+      if (card.length + hourly.length < 3700) cards.push(card + "\n\n" + hourly);
+      else cards.push(card, hourly);
+      cards.push(paymentsByDayMessage(a, pay, todayKey));
+      overview.push(
+        `${icon} <b>${esc(a.name)}</b>\n      ${money(a.spend)} ${a.currency} · ${a.msgs} mesaj` +
+          (a.balance != null ? ` · borç ${money(a.balance)}` : "") + (a.activeCampaigns ? "" : " · kampanya yok")
       );
     }
     st.spend = a.spend;
@@ -584,7 +602,7 @@ async function runOnce() {
     else
       for (const f of failures)
         apiConds.set("api:" + f.id, `🚨 ${f.id}: veri alınamadı (${esc(f.err.message)})${apiErrorHint(f.err) ? "\n👉 " + esc(apiErrorHint(f.err)) : ""}`);
-    if (doReport) for (const f of failures) cards.push(`🚨 <b>${f.id}</b>: veri alınamadı`);
+    if (doReport) for (const f of failures) overview.push(`🚨 <b>${f.id}</b>\n      veri alınamadı`);
   }
   // Hata sürerken tekrar hatırlatma (daha sık): 1 saat
   const savedRepeat = CFG.repeatHours;
@@ -594,8 +612,9 @@ async function runOnce() {
 
   for (const m of alertMsgs) await send("🔔 " + m);
   if (doReport) {
-    await send(`📊 <b>Reklam Raporu</b> — ${clock(now)}`);
+    await send(`📊 <b>Reklam Raporu</b> — ${clock(now)}\n${LINE}\n${overview.join("\n")}`);
     for (const c of cards) await send(c);
+    state.lastReportHour = hourKey;
     state.lastReport = now;
   }
   fs.writeFileSync(CFG.stateFile, JSON.stringify(state));
