@@ -51,6 +51,7 @@ const CAMPAIGN_STATUS = {
   WITH_ISSUES: ["⚠️", "Sorunlu"],
   PENDING_REVIEW: ["⏳", "İncelemede"],
   IN_PROCESS: ["⏳", "İşleniyor"],
+  GONE: ["🗑", "Silinmiş/arşivlenmiş"],
 };
 const BILLING_EVENTS = {
   ad_account_billing_charge: { icon: "✅", label: "Ödeme alındı", sign: 1 },
@@ -228,13 +229,17 @@ async function attachBudgetsAndStats(id, rows, notes, full) {
   try {
     const ads = await graphAll(`act_${id}/insights`, {
       level: "ad",
-      fields: "ad_id,ad_name,campaign_id,spend,actions",
+      fields: "ad_id,ad_name,campaign_id,campaign_name,spend,actions",
       date_preset: "today",
       limit: "200",
     });
     for (const a of ads.data) {
-      const row = rows.get(a.campaign_id);
-      if (!row) continue;
+      let row = rows.get(a.campaign_id);
+      if (!row) {
+        // Listede olmayan (silinmiş/arşivlenmiş) kampanyanın bugünkü harcaması da gösterilsin
+        row = { id: a.campaign_id, name: a.campaign_name || a.campaign_id, status: "GONE", dailyBudget: 0, lifetimeBudget: 0, spend: 0, msgs: 0, ads: [] };
+        rows.set(a.campaign_id, row);
+      }
       const spend = Number(a.spend ?? 0);
       const msgs = actionCount(a.actions);
       row.spend += spend;
@@ -463,6 +468,10 @@ function summaryMessage(a, icon, pay, rSpend, rMsgs, todayKey) {
   out.push(`• Son rapordan beri: +${m(rSpend)} · +${rMsgs} mesaj`);
 
   out.push("", "📣 <b>KAMPANYALAR</b>", ...campaignLines(a));
+  const listed = a.campaigns.reduce((t, c) => t + c.spend, 0);
+  const listedMsgs = a.campaigns.reduce((t, c) => t + c.msgs, 0);
+  if (a.spend - listed > 1 || a.msgs - listedMsgs > 0)
+    out.push(`ℹ️ Kampanyalara dağıtılamayan: ${m(Math.max(0, a.spend - listed))} · ${Math.max(0, a.msgs - listedMsgs)} mesaj`);
   if (a.badNames.length) out.push(`⚠️ Sorunlu reklam: ${esc(a.badNames.slice(0, 3).join(", "))}`);
   if (a.lifetime != null) out.push("", `ℹ️ Açılıştan beri çekilen: ${m(a.lifetime)} (${tax(a.lifetime)})`);
   if (a.notes.length) out.push("ℹ️ " + a.notes.join(", "));
