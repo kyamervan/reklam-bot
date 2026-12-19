@@ -249,6 +249,17 @@ async function attachBudgetsAndStats(id, rows, notes, full) {
   } catch {
     notes.push("kampanya verisi okunamadı");
   }
+  // Listede çıkmayan kampanyaların gerçek durumunu tek tek sor (silinmiş mi, hâlâ aktif mi?)
+  for (const row of rows.values()) {
+    if (row.status !== "GONE") continue;
+    try {
+      const c = await graph(row.id, { fields: "effective_status,configured_status,updated_time" });
+      row.realStatus = c.effective_status;
+      row.updated = c.updated_time;
+    } catch {
+      row.realStatus = null;
+    }
+  }
 }
 
 // Bir hesabın tüm verisini toplar. full=false: sadece uyarı için gereken hafif okuma.
@@ -423,7 +434,12 @@ function campaignLines(a) {
   if (!shown.length) return ["Çalışan kampanya yok."];
   const out = [];
   for (const c of shown) {
-    const [icon, label] = CAMPAIGN_STATUS[c.status] ?? ["•", c.status];
+    let [icon, label] = CAMPAIGN_STATUS[c.status] ?? ["•", c.status];
+    if (c.status === "GONE" && c.realStatus) {
+      const real = { DELETED: "Silinmiş", ARCHIVED: "Arşivlenmiş" }[c.realStatus];
+      [icon, label] = real ? ["🗑", real] : ["❗", `Durumu: ${c.realStatus} (listede çıkmıyor, kontrol et)`];
+      if (c.updated) label += ` · son değişiklik ${clock(c.updated)}`;
+    }
     out.push(`${icon} <b>${esc(c.name)}</b> — ${label}`);
     out.push(`   Bütçe: ${budgetText(c, a.currency)}`);
     out.push(`   Bugün: ${money(c.spend)} ${a.currency} · ${c.msgs} mesaj` + (c.msgs ? ` · mesaj başı ${money(c.spend / c.msgs)} ${a.currency}` : ""));
