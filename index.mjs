@@ -529,28 +529,6 @@ function payableMessage(rows, failedIds) {
   return out.join("\n");
 }
 
-// Her firmanın aktif kampanya bütçeleri — tek mesaj
-function budgetMessage(accounts) {
-  const out = ["📣 <b>REKLAM BÜTÇELERİ</b> (aktif kampanyalar)", ""];
-  for (const a of accounts) {
-    const active = a.campaigns.filter((c) => c.status === "ACTIVE");
-    out.push(`<b>${esc(a.name)}</b>`);
-    if (!active.length) {
-      out.push("   Aktif kampanya yok", "");
-      continue;
-    }
-    const daily = active.reduce((t, c) => t + (c.dailyBudget || c.setDaily || 0), 0);
-    const lifetime = active.reduce((t, c) => t + (!c.dailyBudget && !c.setDaily ? c.lifetimeBudget || c.setLifetime || 0 : 0), 0);
-    let head = daily ? `   Günlük bütçe: <b>${money(daily)} ${a.currency}</b>` : "";
-    if (lifetime) head += (head ? " + " : "   ") + `toplam bütçe ${money(lifetime)} ${a.currency}`;
-    out.push(head || "   Bütçe okunamadı");
-    if (daily) out.push(`   Bugün harcanan: ${money(a.spend)} ${a.currency} (%${Math.round((a.spend / daily) * 100)})`);
-    for (const c of active) out.push(`   • ${esc(c.name)}: ${budgetText(c, a.currency)}`);
-    out.push("");
-  }
-  return out.join("\n");
-}
-
 function paymentsByDayMessage(a, pay, todayKey) {
   const out = [`🧾 <b>${esc(a.name)} — ${monthLabel(todayKey)} ödemeleri (gün gün)</b>`];
   if (a.payments == null) return out.concat("Ödeme kayıtları okunamadı.").join("\n");
@@ -616,7 +594,6 @@ async function runOnce() {
   const cards = [];
   const overview = [];
   const payable = [];
-  const budgetAccounts = [];
   const failures = [];
 
   for (const id of CFG.accounts) {
@@ -651,7 +628,6 @@ async function runOnce() {
       else cards.push(card, hourly);
       cards.push(paymentsByDayMessage(a, pay, todayKey));
       payable.push({ name: a.name, cur: a.currency, balance: a.balance });
-      budgetAccounts.push(a);
       overview.push(
         `${icon} <b>${esc(a.name)}</b>\n      ${money(a.spend)} ${a.currency} · ${a.msgs} mesaj` +
           (a.balance != null ? ` · borç ${money(a.balance)}` : "") + (a.activeCampaigns ? "" : " · kampanya yok")
@@ -686,11 +662,6 @@ async function runOnce() {
     await send(`📊 <b>Reklam Raporu</b> — ${clock(now)}\n${LINE}\n${overview.join("\n")}`);
     for (const c of cards) await send(c);
     await send(payableMessage(payable, failures.map((f) => f.id)));
-    // Bütçe mesajı 4096 karakteri aşarsa firma sınırından böl
-    const bm = budgetMessage(budgetAccounts);
-    if (bm.length <= 3800) await send(bm);
-    else
-      for (let i = 0; i < budgetAccounts.length; i += 5) await send(budgetMessage(budgetAccounts.slice(i, i + 5)));
     state.lastReportHour = hourKey;
     state.lastReport = now;
   }
