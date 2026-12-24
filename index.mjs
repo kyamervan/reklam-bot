@@ -47,12 +47,25 @@ const MINUS = new Set(["ad_account_billing_refund", "ad_account_billing_chargeba
 
 async function read(id) {
   const info = await graph(`act_${id}`, { fields: "name" });
-  const camps = await all(`act_${id}/campaigns`, { fields: "daily_budget,lifetime_budget", effective_status: JSON.stringify(["ACTIVE"]), limit: "100" });
-  const sets = await all(`act_${id}/adsets`, { fields: "campaign_id,daily_budget", effective_status: JSON.stringify(["ACTIVE"]), limit: "200" });
-  let budget = 0;
-  for (const c of camps) {
-    const own = minor(c.daily_budget);
-    budget += own || sets.filter((s) => s.campaign_id === c.id).reduce((t, s) => t + minor(s.daily_budget), 0);
+  // Dün harcaması olan kampanya/reklam setleri (bugün durmuş olsalar bile) üzerinden bütçe
+  const spent = await all(`act_${id}/insights`, { level: "adset", fields: "campaign_id,adset_id,spend", date_preset: "yesterday", limit: "200" });
+  const byCamp = new Map();
+  for (const r of spent) { if (!r.campaign_id || !(Number(r.spend) > 0)) continue;
+    (byCamp.get(r.campaign_id) ?? byCamp.set(r.campaign_id, []).get(r.campaign_id)).push(r.adset_id); }
+  let budget = 0, lifetime = 0, unknown = 0;
+  for (const [cid, adsets] of byCamp) {
+    try {
+      const c = await graph(cid, { fields: "daily_budget,lifetime_budget" });
+      if (minor(c.daily_budget)) { budget += minor(c.daily_budget); continue; }
+      if (minor(c.lifetime_budget)) { lifetime += minor(c.lifetime_budget); continue; }
+      let found = false;
+      for (const sid of adsets) {
+        const x = await graph(sid, { fields: "daily_budget,lifetime_budget" });
+        if (minor(x.daily_budget)) { budget += minor(x.daily_budget); found = true; }
+        else if (minor(x.lifetime_budget)) { lifetime += minor(x.lifetime_budget); found = true; }
+      }
+      if (!found) unknown++;
+    } catch { unknown++; }
   }
   const ins = await graph(`act_${id}/insights`, { fields: "spend", date_preset: "yesterday" });
   const spend = Number(ins.data?.[0]?.spend ?? 0);
@@ -66,7 +79,7 @@ async function read(id) {
     if (a == null) { noAmt++; continue; }
     paid += (s * a) / DIV; n++;
   }
-  return { name: info.name || id, budget, spend, paid, n, noAmt };
+  return { name: info.name || id, budget, lifetime, unknown, spend, paid, n, noAmt };
 }
 
 const rows = [], fails = [];
@@ -74,11 +87,12 @@ for (const id of IDS) { try { rows.push(await read(id)); } catch (e) { fails.pus
 const T = (k) => rows.reduce((t, r) => t + r[k], 0);
 const line = (a, b, c, d) => `${a.padEnd(14)} ${b.padStart(10)} ${c.padStart(10)} ${d.padStart(10)}`;
 const body = [line("Firma", "Bütçe/gün", "Harcama", "Çekilen"),
-  ...rows.map((r) => line(r.name.slice(0, 14), money(r.budget), money(r.spend), money(r.paid))),
+  ...rows.map((r) => line(r.name.slice(0, 14), (r.budget ? money(r.budget) : r.lifetime || r.unknown ? "bkz.*" : "0,00"), money(r.spend), money(r.paid))),
   line("TOPLAM", money(T("budget")), money(T("spend")), money(T("paid")))];
 const msg = [`📅 <b>Dün (${yKey}) özeti</b>`, "<pre>" + esc(body.join("\n")) + "</pre>",
   `💰 Dün çekilen toplam: <b>${money(T("paid"))} TL</b> (KDV dahil ≈ ${money(T("paid") * (1 + TAX))} TL), ${rows.reduce((t, r) => t + r.n, 0)} ödeme`,
-  `ℹ️ Bütçe = şu an aktif kampanyaların günlük bütçesi (Meta geçmiş bütçeyi vermez). Harcama = dünkü gerçek harcama.`];
+  ...rows.filter((r) => r.lifetime || r.unknown).map((r) => `* ${esc(r.name)}: ` + [r.lifetime ? `toplam (ömür boyu) bütçe ${money(r.lifetime)} TL` : "", r.unknown ? `${r.unknown} kampanyanın bütçesi okunamadı` : ""].filter(Boolean).join(", ")),
+  `ℹ️ Bütçe = dün harcaması olan kampanyaların günlük bütçesi (şu anki değer; durmuş olsalar da sayıldı). Meta geçmiş günün bütçesini vermez. Harcama = dünkü gerçek harcama.`];
 if (rows.some((r) => r.noAmt)) msg.push("ℹ️ Bazı ödemelerin tutarı okunamadı, toplama girmedi.");
 if (fails.length) msg.push("🚫 Okunamayan: " + esc(fails.join("; ")));
 const text = msg.join("\n");
