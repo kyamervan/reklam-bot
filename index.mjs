@@ -587,7 +587,12 @@ async function runOnce() {
   const now = Date.now();
   const todayKey = dayKey(now);
   const hourKey = `${todayKey} ${new Intl.DateTimeFormat("en-GB", { timeZone: TZ, hour: "2-digit", hourCycle: "h23" }).format(now)}`;
-  const doReport = CFG.forceReport || state.lastReportHour !== hourKey; // her saat başında bir kez
+  // Saatlik rapor yok. Günlük rapor: 23:50-23:59 arasındaki ilk çalışmada (günde 1 kez). Ayrıca elle tetiklenince (force_report).
+  const parts = new Intl.DateTimeFormat("en-GB", { timeZone: TZ, hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(now);
+  const hh = Number(parts.find((p) => p.type === "hour").value);
+  const mm = Number(parts.find((p) => p.type === "minute").value);
+  const inDailySlot = hh === 23 && mm >= 50;
+  const doReport = CFG.forceReport || (inDailySlot && state.lastReportDay !== todayKey);
   const sinceUnix = startOfDayUnix(doReport ? todayKey.slice(0, 7) + "-01" : todayKey);
 
   const alertMsgs = [];
@@ -662,7 +667,7 @@ async function runOnce() {
     await send(`📊 <b>Reklam Raporu</b> — ${clock(now)}\n${LINE}\n${overview.join("\n")}`);
     for (const c of cards) await send(c);
     await send(payableMessage(payable, failures.map((f) => f.id)));
-    state.lastReportHour = hourKey;
+    if (!CFG.forceReport) state.lastReportDay = todayKey;
     state.lastReport = now;
   }
   fs.writeFileSync(CFG.stateFile, JSON.stringify(state));
